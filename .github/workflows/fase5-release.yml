@@ -1,0 +1,169 @@
+# Fase 5: copie este archivo a .github/workflows/fase5-release.yml y escriba cada paso.
+# Aquí el pipeline deja de solo reportar: el gate bloquea el release.
+# Se dispara al empujar una etiqueta v* (git tag v1.0.0 && git push origin v1.0.0).
+name: Fase 5 · Release firmado
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write       # crear el GitHub Release
+      packages: write       # publicar la imagen en ghcr.io
+      id-token: write       # firma sin llaves con Sigstore
+      attestations: write   # attestations de procedencia y de SBOM
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 1. Inicie sesión en ghcr.io con docker/login-action y el GITHUB_TOKEN.
+      - name: Iniciar sesión en ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 2. Calcule nombre y etiquetas con docker/metadata-action (images: ghcr.io/${{ github.repository }}).
+      #    El nombre debe ir en minúsculas: metadata-action lo resuelve por usted.
+      - name: Calcular nombre y etiquetas
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag
+            type=sha
+
+      # 3. Construya y publique la imagen desde app/ con docker/build-push-action.
+      #    Guarde el digest: steps.<id>.outputs.digest
+      - name: Construir y publicar
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: app
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Armar la referencia por digest
+        id: ref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          IMAGEN="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "imagen=${IMAGEN}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGEN}@${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      # 4. Gate de vulnerabilidades: escanee la imagen con aquasecurity/trivy-action,
+      #    severity: HIGH,CRITICAL, exit-code: "1", trivyignores: seguridad/fase-5/.trivyignore.yaml,
+      #    version: v0.76.1 (sin esto la action instala una versión anterior de Trivy).
+      #    Cada excepción de la línea base lleva statement con su justificación.
+      #    Si la imagen base trae cientos de CVE del sistema operativo, la corrección es cambiar a una
+      #    base slim o distroless en app/Dockerfile, no llenar la línea base. ignore-unfixed: true
+      #    deja fuera las que todavía no tienen parche; justifique en la presentación si lo usa.
+      - name: Gate de vulnerabilidades (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ steps.ref.outputs.ref }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          trivyignores: seguridad/fase-5/.trivyignore.yaml
+          version: v0.76.1
+
+      # 5. Genere el SBOM CycloneDX con Trivy (format: cyclonedx, output: sbom.cdx.json).
+      - name: Generar SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ steps.ref.outputs.ref }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          skip-setup-trivy: true
+
+      # 6. Gate de correcciones: levante la imagen publicada con bash lab/app.sh iniciar <imagen>
+      #    y corra pytest -m corregida. Las pruebas de las debilidades que corrigieron deben pasar.
+      - name: Python para las pruebas
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Gate de correcciones (pytest)
+        env:
+          IMAGEN_REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          pip install -r seguridad/fase-4/pruebas/requirements.txt
+          bash lab/app.sh iniciar "$IMAGEN_REF"
+          set -a; . lab/app.env; set +a
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null "http://localhost:${APP_PUERTO}/login/" && break
+            sleep 2
+          done
+          python -m pytest seguridad/fase-4/pruebas -m corregida -v
+
+      # 7. Firme la imagen por digest con cosign (sigstore/cosign-installer y cosign sign --yes).
+      #    La action instala por omisión la versión de cosign que trae fijada; use cosign-release para otra.
+      - name: Instalar cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.4
+
+      - name: Firmar la imagen por digest
+        env:
+          IMAGEN_REF: ${{ steps.ref.outputs.ref }}
+        run: cosign sign --yes "$IMAGEN_REF"
+
+      # 8. Atestigüe la procedencia con actions/attest-build-provenance y el SBOM con
+      #    actions/attest-sbom, ambos con push-to-registry: true.
+      - name: Attestation de procedencia
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ref.outputs.imagen }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attestation del SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.ref.outputs.imagen }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: sbom.cdx.json
+          push-to-registry: true
+
+      # 9. Verifique lo que publicó:
+      #      gh attestation verify oci://<imagen>@<digest> -R ${{ github.repository }}
+      #      cosign verify <imagen>@<digest> --certificate-identity-regexp ... --certificate-oidc-issuer ...
+      - name: Verificar attestation y firma
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGEN_REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          gh attestation verify "oci://${IMAGEN_REF}" -R "$GITHUB_REPOSITORY"
+          cosign verify "$IMAGEN_REF" \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/fase5-release\.yml@" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+      # 10. Cree el GitHub Release con gh release create, adjunte sbom.cdx.json y escriba
+      #     en las notas la línea «Imagen: ghcr.io/...@sha256:...». El checkpoint lee ese digest.
+      - name: Crear el GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGEN_REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          printf 'Imagen: %s\n' "$IMAGEN_REF" > notas.md
+          gh release create "$GITHUB_REF_NAME" sbom.cdx.json \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notas.md
