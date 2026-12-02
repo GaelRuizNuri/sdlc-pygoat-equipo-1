@@ -3,7 +3,7 @@ argon2-cffi-bindings==21.2.0
 asgiref==3.8.1
 black==26.10.1
 certifi==2026.10.18
-cffi==2.0.0
+cffi==2.1.1
 charset-normalizer==3.0.1
 cryptography==50.0.0
 crispy-bootstrap4==2022.1
